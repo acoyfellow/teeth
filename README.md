@@ -101,3 +101,13 @@ The mutation check adds 2 passes over the placebo at 35% more cost. It does not 
 - Your test command runs in a temp copy of the repo, but `node_modules` is linked, not copied. Do not point it at code you do not trust.
 
 MIT licensed.
+
+### Advisory checks for committed changes
+
+```sh
+node bin/teeth.mjs check /path/to/repo --base "$BASE_SHA" --test 'bun test' --json
+```
+
+Use a full 40-character base commit SHA and a checkout containing both histories. Set `TEETH_MUTANT` to an absolute path to a native `mutant` binary supporting `--lines` (tested at `11d8adade8fa0688461db5145800f974aa894d2c`). `--base` and `--files` are mutually exclusive. Only added or replaced lines between the merge base and HEAD are candidates. Renames are treated as delete/add. Empty scopes return `NO-SITES` without running tests. This is not evidence of test coverage.
+
+Each selected file runs against a new local clone at HEAD. Uncommitted changes, installed dependencies and ignored files are not copied. Use a self-contained test command. File isolation is not a security sandbox: run PR jobs on ephemeral workers with no secrets or persisted checkout credentials. Timeouts, errors and invalid outcomes are inconclusive (exit 2), not kills. Review surviving mutants before deciding whether a regression assertion is warranted.

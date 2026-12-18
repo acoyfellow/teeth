@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { scope, inCheckout } from "./diff-scope.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -31,7 +32,13 @@ export function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const next = () => argv[++i];
-    if (arg === "--files") options.files = next().split(",").filter(Boolean);
+    if (arg === "--base") {
+      options.base = next();
+      if (!/^[a-f0-9]{40}$/i.test(options.base ?? "")) throw new Error("--base requires a full commit SHA");
+    } else if (arg === "--files") {
+      options.files = next().split(",").filter(Boolean);
+      if (!options.files.length) throw new Error("empty --files");
+    }
     else if (arg === "--min") options.min = Number(next());
     else if (arg === "--test") options.test = next();
     else if (arg === "--json") options.json = true;
@@ -41,6 +48,7 @@ export function parseArgs(argv) {
     else if (!options.repo) options.repo = resolve(arg);
     else throw new Error(`unknown argument: ${arg}`);
   }
+  if (options.base && options.files.length) throw new Error("--base conflicts with --files");
   if (!options.repo) throw new Error("usage: teeth check <repo> [--files a.ts,b.ts] [--min 0.5] [--test CMD] [--json]");
   if (!(options.min >= 0 && options.min <= 1)) throw new Error("--min must be between 0 and 1");
   return options;
@@ -87,11 +95,18 @@ export function findMutant(explicit) {
 }
 
 export function score(reports) {
-  const mutants = reports.flatMap((report) => report.mutants.map((mutant) => ({ ...mutant, file: report.file })));
-  const killed = mutants.filter((mutant) => mutant.status === "killed" || mutant.status === "timeout").length;
-  const survived = mutants.filter((mutant) => mutant.status === "survived");
+  let killed = 0;
+  const survived = [], inconclusive = [];
+  for (const report of reports) {
+    for (const mutant of report.mutants) {
+      const entry = { ...mutant, file: report.file };
+      if (mutant.status === "killed") killed++;
+      else if (mutant.status === "survived") survived.push(entry);
+      else inconclusive.push(entry);
+    }
+  }
   const evaluated = killed + survived.length;
-  return { evaluated, killed, survived, bite: evaluated === 0 ? null : killed / evaluated };
+  return { evaluated, killed, survived, bite: evaluated ? killed / evaluated : null, inconclusive };
 }
 
 export function hint(repo, survivor) {
@@ -102,6 +117,7 @@ export function hint(repo, survivor) {
 
 export function verdict(result, min) {
   if (result.baselineRed) return { code: 2, label: "RED", reason: `the test suite fails on unchanged code, so it cannot judge anything (${result.redDetail ?? "no detail"})` };
+  if (result.inconclusive?.length) return { code: 2, label: "INCONCLUSIVE", reason: `${result.inconclusive.length} mutation outcomes could not be evaluated` };
   if (result.bite === null) return { code: 0, label: "NO-SITES", reason: "no mutable decision points in these files" };
   if (result.bite < min) return { code: 1, label: "TOOTHLESS", reason: `bite rate ${pct(result.bite)} is under ${pct(min)}` };
   return { code: 0, label: "TEETH", reason: `bite rate ${pct(result.bite)} meets ${pct(min)}` };
@@ -109,12 +125,17 @@ export function verdict(result, min) {
 
 const pct = (value) => `${Math.round(value * 100)}%`;
 
-function runMutant(options, file) {
+function runMutant(options, file, lines) {
   const args = ["run", "--repo", options.repo, "--file", file, "--operators", OPERATORS.join(","), "--test", options.test, "--json", "--timeout-ms", String(options.timeoutMs)];
+  if (lines !== undefined) args.push("--lines", lines.join(","));
   const done = spawnSync(findMutant(options.mutant), args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
-  try {
-    return { file, ...JSON.parse(done.stdout) };
-  } catch {
+  if (done.error) throw done.error;
+  if (done.status === 0) {
+    const report = JSON.parse(done.stdout);
+    if (!Array.isArray(report.mutants) || report.total !== report.mutants.length ||
+        (lines && report.mutants.some(m => !lines.includes(m.line)))) throw new Error("Invalid or out-of-scope report");
+    return { ...report, file };
+  } else {
     const stderr = done.stderr ?? "";
     if (/meaningless|baseline|timed out/i.test(stderr)) return { file, baselineRed: true, mutants: [], stderr };
     throw new Error(`mutant gave no report for ${file}: ${stderr.slice(-400)}`);
@@ -122,11 +143,13 @@ function runMutant(options, file) {
 }
 
 export function check(options) {
-  const files = options.files.length > 0 ? options.files : changedFiles(options.repo);
-  const reports = files.map((file) => runMutant(options, file));
+  const diff = options.base ? scope(options.repo, options.base, isMutableSource) : undefined;
+  const files = diff ? diff.files.map(f => f.file) : options.files.length ? options.files : changedFiles(options.repo);
+  const reports = diff ? diff.files.map(({ file, lines }) => inCheckout(options.repo, diff.head,
+    repo => runMutant({ ...options, repo }, file, lines))) : files.map(file => runMutant(options, file));
   const red = reports.find((report) => report.baselineRed);
-  const result = { repo: options.repo, files, baselineRed: Boolean(red), redDetail: red ? red.stderr.trim().split("\n").slice(-3).join(" ") : null, ...score(reports) };
-  return { ...result, verdict: verdict(result, options.min), hints: result.survived.map((survivor) => hint(options.repo, survivor)) };
+  const result = { repo: options.repo, files, diff, baselineRed: Boolean(red), redDetail: red ? red.stderr.trim().split("\n").slice(-3).join(" ") : null, ...score(reports) };
+  return { ...result, verdict: verdict(result, options.min), hints: result.survived.map(s => diff ? `${s.file}:${s.line} ${s.operator} survived` : hint(options.repo, s)) };
 }
 
 function print(result, min) {

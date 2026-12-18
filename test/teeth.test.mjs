@@ -29,18 +29,29 @@ test("only hand-written TypeScript sources are mutated", () => {
   assert.equal(isMutableSource("README.md"), false);
 });
 
-test("score counts timeouts as killed and ignores errors", () => {
+test("score separates timeout and error from conclusive outcomes", () => {
   const result = score([{ file: "a.ts", mutants: [
     { line: 1, operator: "x", status: "killed" },
     { line: 2, operator: "x", status: "timeout" },
     { line: 3, operator: "x", status: "survived" },
     { line: 4, operator: "x", status: "error" },
   ] }]);
-  assert.equal(result.evaluated, 3);
-  assert.equal(result.killed, 2);
+  assert.equal(result.evaluated, 2);
+  assert.equal(result.killed, 1);
   assert.equal(result.survived.length, 1);
   assert.equal(result.survived[0].file, "a.ts");
-  assert.equal(result.bite, 2 / 3);
+  assert.equal(result.bite, 1 / 2);
+  assert.deepEqual(result.inconclusive.map(m => m.status), ['timeout','error']);
+  assert.equal(verdict(result, 0.5).code, 2);
+});
+
+test('inconclusive runs cannot give a passing verdict', () => {
+  for (const status of ['timeout','error','invalid','unknown']) {
+    const r = score([{file:'a.ts', mutants:[{status}]}]);
+    assert.equal(r.killed, 0);
+    assert.equal(r.bite, null);
+    assert.equal(verdict(r, 0).label, 'INCONCLUSIVE');
+  }
 });
 
 test("score of no mutants has no bite rate", () => {
@@ -84,4 +95,20 @@ test("the extension tracks only hand-written sources the agent edits inside the 
   assert.equal(touchedSource("/w", "edit", { path: "test/a.test.ts" }), null);
   assert.equal(touchedSource("/w", "edit", { path: "/elsewhere/c.ts" }), null);
   assert.equal(touchedSource("/w", "read", { path: "src/a.ts" }), null);
+});
+
+import { addedLines } from '../bin/diff-scope.mjs';
+
+test('zero-context hunks select additions only, including omitted counts', () => {
+  assert.deepEqual(addedLines(''), []);
+  assert.deepEqual(addedLines('@@ -3,4 +2,0 @@'), []);
+  assert.deepEqual(addedLines('@@ -1 +1 @@\n+@@ -2 +9 @@\n@@ -8,0 +9,2 @@ f'), [1,9,10]);
+  assert.throws(() => addedLines('@@ broken'), /Malformed/);
+  assert.throws(() => addedLines('@@ -1 +1,999999999 @@'), /oversized/);
+});
+
+test('invalid selectors never fall back to working tree discovery', () => {
+  for (const args of [['--base'], ['--base','HEAD'], ['--files',''], ['--base','f'.repeat(40),'--files','a.ts']]) {
+    assert.throws(() => parseArgs(['check','.', ...args]));
+  }
 });

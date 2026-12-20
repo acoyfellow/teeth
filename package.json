@@ -4,6 +4,7 @@
   "type": "module",
   "bin": { "teeth": "bin/teeth.mjs" },
   "pi": { "extensions": ["./extension/index.ts"] },
-  "scripts": { "test": "node --experimental-strip-types --test test/teeth.test.mjs" },
+  "scripts": { "test": "node --experimental-strip-types --test test/teeth.test.mjs test/prefilter.test.mjs" },
+  "dependencies": { "@tsrs/wasm": "7.1.0" },
   "license": "MIT"
 }

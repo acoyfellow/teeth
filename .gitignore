@@ -3,3 +3,4 @@ scan/*.log
 scan/candidates.json
 scan/gates.json
 .DS_Store
+node_modules/

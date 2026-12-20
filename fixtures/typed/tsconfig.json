@@ -1,0 +1,4 @@
+{
+  // strict, so the prefilter checks with --strict too
+  "compilerOptions": { "strict": true, "noEmit": true, "target": "es2022", "module": "preserve", "allowImportingTsExtensions": true },
+}

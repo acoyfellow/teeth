@@ -111,3 +111,31 @@ node bin/teeth.mjs check /path/to/repo --base "$BASE_SHA" --test 'bun test' --js
 Use a full 40-character base commit SHA and a checkout containing both histories. Set `TEETH_MUTANT` to an absolute path to a native `mutant` binary supporting `--lines` (tested at `5af64ecff4f9acae3848680221637152f3c7b620`). `--base` and `--files` are mutually exclusive. Only added or replaced lines between the merge base and HEAD are candidates. Renames are treated as delete/add. Empty scopes return `NO-SITES` without running tests. This is not evidence of test coverage.
 
 Each selected file runs against a new local clone at HEAD. Uncommitted changes, installed dependencies and ignored files are not copied. Use a self-contained test command. File isolation is not a security sandbox: run PR jobs on ephemeral workers with no secrets or persisted checkout credentials. Timeouts, errors and invalid outcomes are inconclusive (exit 2), not kills. Review surviving mutants before deciding whether a regression assertion is warranted.
+
+### Typecheck prefilter (opt-in, prototype)
+
+```sh
+npm install                       # pulls @tsrs/wasm@7.1.0, pinned
+node bin/teeth.mjs check <repo> --files src/a.ts --test "npm test --silent" --typecheck-prefilter
+```
+
+Some planted bugs do not typecheck: `role === "admin"` becoming `!==` can make a later `role === "editor"` an impossible comparison (TS2367), and `return true` becoming `return false` breaks a `(): true` signature (TS2322). A runtime that strips types still runs them, so the tests "kill" a program the compiler would have rejected. A suite whose command runs `tsc` first kills them with a type error. Neither result says anything about the tests.
+
+With `--typecheck-prefilter`, teeth wraps the test command. Inside each mutant's temp copy, before the tests run, [`@tsrs/wasm`](https://tsrs.customer0.dev/) (tsrs, a Rust port of the TypeScript 7 compiler, as WebAssembly) checks the mutated file and compares its errors with the unmutated file's errors as a multiset of (file, code, message). If the mutation adds an error, the tests are skipped and the mutant is reported as `type-invalid`.
+
+- `type-invalid` is not a kill, not a survivor and not inconclusive. It is left out of the bite rate and listed separately. If every mutant is type-invalid, the verdict is `NO-SITES`.
+- Skipped mutants exit with code 86, which mutant records as `error`, never as a kill. teeth relabels an `error` only when a ledger entry matches the SHA-256 of that exact mutated source, rebuilt from the report's byte span. An entry that matches no mutant, or one whose tests ran, stops the run. Timeouts stay inconclusive.
+- A red baseline is still `RED`. mutant's baseline run sees the unmutated file and goes straight to the tests. mutant's own `invalid` status stays inconclusive.
+- If tsrs cannot check the unmutated file, teeth refuses to start. If a check fails on one mutant, its tests run as normal, and the error is counted in the `prefilter` stats.
+- The check runs with `--ignoreConfig --skipLibCheck --types "" --lib es2022 --module preserve --moduleResolution bundler`. It adds `--strict` only when `tsconfig.json` sets it. Relative imports resolve; ambient `@types` packages do not. Both of those gaps can only hide errors, so a type-invalid mutant may get through, but a valid one should not be skipped.
+
+Measured latency on `fixtures/typed` (7 mutants, 4 type-invalid), with Node 22.23 on a 4-vCPU Linux sandbox, using `TEETH_MUTANT=… node scan/prefilter-bench.mjs`:
+
+| | p50 |
+|---|---|
+| tsrs check per mutant, warm process (worker thread + check) | 58 ms (p95 65 ms, n=35) |
+| fresh node process + wasm load + check (what the shim pays) | 196 ms |
+| shim decision under `mutant --concurrency 4` | 290 ms (4 checks contend for 4 vCPUs) |
+| this fixture's own test command, for comparison | 140 ms |
+
+On a toy suite this fast, the prefilter costs more than it saves. Its value is correctness: type-invalid mutants stop inflating the bite rate (fixtures/typed: 6/7 without the prefilter, 2/3 with 4 type-invalid). It also saves one full suite run per type-invalid mutant on slow suites. One `prefilter` entry per file in `--json` reports `checked`, `typeInvalid`, `errors`, `p50Ms`, `p95Ms` and `decisionP50Ms`.
